@@ -66,3 +66,9 @@ If `probseer` supports your work, please cite the related papers below.
   year={2026}
 }
 ```
+
+---
+
+<p align="center">
+👤 <i>Jef Jonkers</i>
+</p>
