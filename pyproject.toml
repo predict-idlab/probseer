@@ -23,6 +23,11 @@ build-backend = "scikit_build_core.build"
 
 [tool.scikit-build]
 wheel.packages = ["src/probseer"]
+sdist.exclude = [
+    ".github",
+    "examples",
+    "tests",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
