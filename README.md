@@ -9,14 +9,19 @@ The package is designed for workflows where a model returns a full predictive di
 
 ## 📦 Installation
 
-This project uses [`uv`](https://docs.astral.sh/uv/) for environment and dependency management.
+`probseer` is available on PyPI under the package name `probseer`.
 
 ```bash
-uv sync
-uv run python -c "import probseer; print('probseer ready')"
+pip install probseer
 ```
 
-For development, tests, and notebooks, install all dependency groups:
+If you use [`uv`](https://docs.astral.sh/uv/) in your own project:
+
+```bash
+uv add probseer
+```
+
+For local development, tests, and notebooks from this repository, install all dependency groups:
 
 ```bash
 uv sync --all-groups
