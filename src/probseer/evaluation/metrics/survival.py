@@ -1266,6 +1266,16 @@ def energy_score_localized(
     )
 
 
+def _all_coordinates_observed(event: ArrayLike, n_samples: int, d: int) -> np.ndarray:
+    """Per-row indicator that every coordinate is observed, from event of shape (n,) or (n, d)."""
+    event = np.asarray(event, dtype=int)
+    if event.ndim == 1 and event.shape[0] == n_samples:
+        return event != 0
+    if event.ndim == 2 and event.shape == (n_samples, d):
+        return np.all(event != 0, axis=1)
+    raise ValueError(f"event must have shape ({n_samples},) or ({n_samples}, {d}), got {event.shape}.")
+
+
 def energy_score_marginalized(
     event_time: ArrayLike,
     event: ArrayLike,
@@ -1284,25 +1294,30 @@ def energy_score_marginalized(
     averaging the localized energy score over samples from the conditional censoring
     law C | Y, Delta, X.
 
-    For censored observations (Delta = 0) in standard univariate right censoring,
-    the censoring time is observed exactly as C = Y, so the score collapses to the
-    localized score with c = Y. For uncensored observations (Delta = 1), the score
-    is averaged over the provided censoring-time samples.
+    The censoring time C is shared by all d coordinates, Y_k = min(T_k, C). If at least one
+    coordinate is censored, C is observed exactly as C = max_k Y_k (censored coordinates equal
+    C and observed ones do not exceed it), so the score collapses to the localized score at that
+    C. If every coordinate is observed, C >= max_k Y_k is unknown and the score is averaged over
+    the provided censoring-time samples. For d = 1 this is standard univariate right censoring
+    (C = Y when censored).
 
     Args:
         event_time (ArrayLike): Observed times Y = min(T, C). Shape (n_samples,) or (n_samples, d).
-        event (ArrayLike): Event indicators Delta. Shape (n_samples,).
+        event (ArrayLike): Event indicators Delta. Shape (n_samples,), with 1 if every coordinate
+            is observed and 0 if at least one is censored, or (n_samples, d) with one indicator
+            per coordinate.
         y_pred_samples (ArrayLike): Predicted samples. Shape (n_samples, n_draws) or
             (n_samples, n_draws, d).
-        censor_time_samples (ArrayLike): Samples from the conditional censoring law.
-            Shape (n_samples, n_censor_draws) or (n_samples, n_censor_draws, d).
+        censor_time_samples (ArrayLike): Samples of the shared censoring time from its conditional
+            law C | C >= max_k Y_k, X, used for rows with every coordinate observed. Shape
+            (n_samples, n_censor_draws); shape (n_samples, n_censor_draws, d) is accepted when the
+            draws are identical across coordinates.
         sample_weight (ArrayLike | None, optional): Sample weights.
         reduction (str | None, optional): 'mean', 'sum', or None.
 
     Returns:
         float | np.ndarray: Marginalized localized energy score according to reduction.
     """
-    event = np.asarray(event, dtype=int)
     y_pred_samples = _to_3d_samples(y_pred_samples)
     n_samples, _, d = y_pred_samples.shape
     y_true = _to_2d_observed(event_time, n_samples=n_samples)
@@ -1311,51 +1326,45 @@ def energy_score_marginalized(
         raise ValueError(
             f"Observed dimension ({y_true.shape[1]}) and predictive sample dimension ({d}) must match."
         )
-    if event.ndim != 1 or event.shape[0] != n_samples:
-        raise ValueError("event must be a 1D array of length n_samples.")
+    all_observed = _all_coordinates_observed(event, n_samples, d)
 
     c_samples = np.asarray(censor_time_samples, dtype=float)
-    if c_samples.ndim == 2:
-        c_samples = c_samples[:, :, None]
-    if c_samples.ndim != 3:
+    if c_samples.ndim == 3:
+        if c_samples.shape[2] not in (1, d):
+            raise ValueError(
+                f"Censoring-time sample dimension ({c_samples.shape[2]}) must be 1 or match the observed/sample "
+                f"dimension ({d})."
+            )
+        if not np.array_equal(c_samples, np.broadcast_to(c_samples[:, :, :1], c_samples.shape)):
+            raise ValueError("censor_time_samples must be identical across coordinates: the censoring time is shared.")
+        c_samples = c_samples[:, :, 0]
+    if c_samples.ndim != 2:
         raise ValueError(
             "censor_time_samples must have shape (n_samples, n_censor_draws) or "
             "(n_samples, n_censor_draws, d)."
         )
     if c_samples.shape[0] != n_samples:
         raise ValueError("censor_time_samples must have the same number of samples as event_time.")
-    if c_samples.shape[2] != d:
-        raise ValueError(
-            f"Censoring-time sample dimension ({c_samples.shape[2]}) must match observed/sample dimension ({d})."
-        )
 
+    # Shared censoring time: known as max_k Y_k when some coordinate is censored.
+    c_known = y_true.max(axis=1)
     score = np.zeros(n_samples, dtype=float)
 
     for i in range(n_samples):
-        # Standard right-censoring case: if censored, C = Y exactly
-        if event[i] == 0:
-            c_i = y_true[i]
-            score[i] = energy_score_localized(
-                event_time=y_true[i : i + 1],
-                event=event[i : i + 1],
-                fixed_censor_time=c_i[None, :],
-                y_pred_samples=y_pred_samples[i : i + 1],
-                sample_weight=None,
-                reduction="mean",
-            )
+        row = {
+            "event_time": y_true[i : i + 1],
+            "event": np.array([int(all_observed[i])]),
+            "y_pred_samples": y_pred_samples[i : i + 1],
+            "sample_weight": None,
+            "reduction": "mean",
+        }
+        if not all_observed[i]:
+            score[i] = energy_score_localized(fixed_censor_time=float(c_known[i]), **row)
             continue
 
         local_scores = np.zeros(c_samples.shape[1], dtype=float)
         for j in range(c_samples.shape[1]):
-            c_ij = c_samples[i, j]
-            local_scores[j] = energy_score_localized(
-                event_time=y_true[i : i + 1],
-                event=event[i : i + 1],
-                fixed_censor_time=c_ij[None, :],
-                y_pred_samples=y_pred_samples[i : i + 1],
-                sample_weight=None,
-                reduction="mean",
-            )
+            local_scores[j] = energy_score_localized(fixed_censor_time=float(c_samples[i, j]), **row)
         score[i] = np.mean(local_scores)
 
     sample_weight = validate_sample_weight(
@@ -1398,15 +1407,19 @@ def energy_score_marginalized_cens_dist(
         - the predictive distribution for the event time is represented by samples,
         - the censoring distribution is represented by a discrete CDF.
 
-    The localized score is computed via `energy_score_localized_survival(...)`.
-    The marginalization is exact with respect to the discrete censoring law:
-        - if Delta = 0, then C = Y exactly;
-        - if Delta = 1, then C is distributed according to the censoring law
-          truncated to {C >= Y}.
+    The localized score is computed via `energy_score_localized(...)`. The censoring time C is
+    shared by all d coordinates, Y_k = min(T_k, C), and the marginalization is exact with
+    respect to the discrete censoring law:
+        - if at least one coordinate is censored, then C = max_k Y_k exactly;
+        - if every coordinate is observed, then C is distributed according to the censoring
+          law truncated to {C >= max_k Y_k}.
+    For d = 1 this is standard univariate right censoring (C = Y when censored).
 
     Args:
         event_time (ArrayLike): Observed times Y = min(T, C). Shape (n_samples,) or (n_samples, d).
-        event (ArrayLike): Event indicators Delta. Shape (n_samples,).
+        event (ArrayLike): Event indicators Delta. Shape (n_samples,), with 1 if every coordinate
+            is observed and 0 if at least one is censored, or (n_samples, d) with one indicator
+            per coordinate.
         y_pred_samples (ArrayLike): Predicted samples. Shape (n_samples, n_draws) or
             (n_samples, n_draws, d).
         y_pred_censoring_cdf (ArrayLike | list[ArrayLike]): Predicted censoring CDF values.
@@ -1422,11 +1435,8 @@ def energy_score_marginalized_cens_dist(
         float | np.ndarray: Marginalized localized energy score according to reduction.
 
     Notes:
-        - This uses a scalar right-censoring distribution C. If `y_pred_samples` is multivariate,
-          the scalar censoring time is passed to `energy_score_localized_survival`, which applies
-          it componentwise.
+        - The scalar censoring time is applied componentwise to the predictive samples.
     """
-    event = np.asarray(event, dtype=int)
     y_pred_samples = _to_3d_samples(y_pred_samples)
     n_samples, _, d = y_pred_samples.shape
     y_true = _to_2d_observed(event_time, n_samples=n_samples)
@@ -1435,33 +1445,27 @@ def energy_score_marginalized_cens_dist(
         raise ValueError(
             f"Observed dimension ({y_true.shape[1]}) and predictive sample dimension ({d}) must match."
         )
-    if event.ndim != 1 or event.shape[0] != n_samples:
-        raise ValueError("event must be a 1D array of length n_samples.")
+    all_observed = _all_coordinates_observed(event, n_samples, d)
 
+    # Shared censoring time: known as max_k Y_k when some coordinate is censored, else C >= max_k Y_k.
+    c_known = y_true.max(axis=1)
     score = np.zeros(n_samples, dtype=float)
 
     for i in range(n_samples):
-        y_i_scalar = (
-            float(np.asarray(event_time)[i])
-            if np.asarray(event_time).ndim == 1
-            else float(y_true[i, 0])
-        )
-
-        # Standard right-censoring case: if censored, C = Y exactly
-        if event[i] == 0:
-            score[i] = energy_score_localized(
-                event_time=y_true[i : i + 1],
-                event=event[i : i + 1],
-                fixed_censor_time=np.array([y_i_scalar], dtype=float),
-                y_pred_samples=y_pred_samples[i : i + 1],
-                sample_weight=None,
-                reduction="mean",
-            )
+        row = {
+            "event_time": y_true[i : i + 1],
+            "event": np.array([int(all_observed[i])]),
+            "y_pred_samples": y_pred_samples[i : i + 1],
+            "sample_weight": None,
+            "reduction": "mean",
+        }
+        if not all_observed[i]:
+            score[i] = energy_score_localized(fixed_censor_time=float(c_known[i]), **row)
             continue
 
-        # Delta = 1: average over C | C >= Y using the discrete censoring CDF
+        # Every coordinate observed: average over C | C >= max_k Y_k using the discrete censoring CDF
         c_thresholds, c_pmf = cdf_point_masses(y_pred_censoring_cdf[i])  # type: ignore
-        support_mask = c_thresholds >= y_i_scalar
+        support_mask = c_thresholds >= c_known[i]
 
         surv_left = float(np.sum(c_pmf[support_mask]))
         surv_left = float(np.clip(surv_left, eps, None))
@@ -1469,14 +1473,7 @@ def energy_score_marginalized_cens_dist(
 
         local_scores = np.zeros(np.sum(support_mask), dtype=float)  # type: ignore
         for j, c_val in enumerate(c_thresholds[support_mask]):
-            local_scores[j] = energy_score_localized(
-                event_time=y_true[i : i + 1],
-                event=event[i : i + 1],
-                fixed_censor_time=np.array([float(c_val)], dtype=float),
-                y_pred_samples=y_pred_samples[i : i + 1],
-                sample_weight=None,
-                reduction="mean",
-            )
+            local_scores[j] = energy_score_localized(fixed_censor_time=float(c_val), **row)
 
         score[i] = float(np.sum(cond_weights * local_scores))
 
